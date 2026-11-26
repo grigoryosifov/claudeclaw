@@ -13,6 +13,7 @@ import { initConfig, loadSettings, reloadSettings, resolvePrompt, type Heartbeat
 import { getDayAndMinuteAtOffset, buildClockPromptPrefix } from "../timezone";
 import { startWebUi, type WebServerHandle } from "../web";
 import { getOrCreateWebToken } from "../ui/auth";
+import { claudeClawDir } from "../paths";
 import type { Job } from "../jobs";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
 import { PluginManager, setPluginManager } from "../plugins";
@@ -611,7 +612,7 @@ export async function start(args: string[] = []) {
     const webToken = await getOrCreateWebToken();
     web = startWebWithFallback(currentSettings.web.host, webPort, webToken);
     currentSettings.web.port = web.port;
-    console.log(`[${ts()}] Web UI: http://${web.host}:${web.port}/?token=${webToken}`);
+    console.log(`[${ts()}] Web UI: http://${web.host}:${web.port}/ (login token in ${join(claudeClawDir(), "web.token")}, not logged)`);
   }
 
   // --- Helpers ---
