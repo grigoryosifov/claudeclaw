@@ -20,6 +20,7 @@ import { callApi, TELEGRAM_API_BASE as API_BASE } from "../telegramApi";
 import { markdownToTelegramHtml, normalizeTelegramText, renderTelegramChunks } from "../telegramText";
 import { deliverFinalReply, resolveStreamingMode, sendChunks, type StreamingMode, type TelegramApiCall } from "../telegramDeliver";
 import { CONTINUE_PREFIX, StoppedStore, handleContinueTap, sendStopped } from "../telegramContinue";
+import { getTelegramSessionKey } from "../telegramSessionKey";
 
 // --- Telegram Bot API (raw fetch, zero deps) ---
 
@@ -38,6 +39,7 @@ interface TelegramMessage {
   quote?: { text?: string };
   chat: { id: number; type: string };
   message_thread_id?: number;
+  is_topic_message?: boolean;
   text?: string;
   caption?: string;
   photo?: TelegramPhotoSize[];
@@ -968,20 +970,6 @@ async function handleMyChatMember(update: TelegramMyChatMemberUpdate): Promise<v
   }
 }
 
-function getTelegramSessionKey(
-  chatId: number,
-  threadId: number | undefined,
-  userId: number | undefined,
-  isPrivate: boolean,
-  dmIsolation: "shared" | "perUser",
-): string | undefined {
-  if (isPrivate) {
-    if (dmIsolation === "perUser" && userId !== undefined) return `tg:dm:${userId}`;
-    return undefined;
-  }
-  if (threadId !== undefined) return `tg:${chatId}:${threadId}`;
-  return `tg:${chatId}`;
-}
 
 // --- Message handler ---
 
@@ -998,7 +986,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   const hasVoice = Boolean(message.voice || message.audio || isAudioDocument(message.document));
   const hasDocument = Boolean(message.document && isDocumentAttachment(message.document));
   const hasMedia = Boolean(message.video || message.animation || message.sticker || message.video_note);
-  const sessionKey = getTelegramSessionKey(chatId, threadId, userId, isPrivate, config.dmIsolation);
+  const sessionKey = getTelegramSessionKey(chatId, threadId, userId, isPrivate, config.dmIsolation, message.is_topic_message === true);
 
   if (!isPrivate && !isGroup) return;
 
