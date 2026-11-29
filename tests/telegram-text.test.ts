@@ -74,3 +74,36 @@ test("markdownToTelegramHtml escapes HTML and converts the basics", () => {
   expect(markdownToTelegramHtml("- item")).toBe("• item");
   expect(markdownToTelegramHtml("`x<y`")).toBe("<code>x&lt;y</code>");
 });
+
+test("a reply written in Telegram HTML keeps its formatting tags", () => {
+  expect(markdownToTelegramHtml("🤖 <b>Claude 3</b> · created")).toBe("🤖 <b>Claude 3</b> · created");
+  expect(markdownToTelegramHtml("<b>bold <i>both</i></b>")).toBe("<b>bold <i>both</i></b>");
+  expect(markdownToTelegramHtml("<b>a</b> and **c**")).toBe("<b>a</b> and <b>c</b>");
+  expect(markdownToTelegramHtml("<b>a & b < c</b>")).toBe("<b>a &amp; b &lt; c</b>");
+  expect(markdownToTelegramHtml("<B>x</b>")).toBe("<b>x</b>");
+  expect(markdownToTelegramHtml("<b><b>x</b></b>")).toBe("<b><b>x</b></b>");
+});
+
+test("code written as HTML is protected from the markdown steps", () => {
+  expect(markdownToTelegramHtml("<code>__init__</code>")).toBe("<code>__init__</code>");
+  expect(markdownToTelegramHtml("<code>[a](b)</code>")).toBe("<code>[a](b)</code>");
+  expect(markdownToTelegramHtml("<pre>- one\n- two\n**x** <y></pre>")).toBe("<pre><code>- one\n- two\n**x** &lt;y&gt;</code></pre>");
+  expect(markdownToTelegramHtml("<pre><code>a_b_c</code></pre>")).toBe("<pre><code>a_b_c</code></pre>");
+});
+
+test("tags that would cross the markdown around them are escaped, never sent crossed", () => {
+  expect(markdownToTelegramHtml("**<i>a**</i>")).toBe("<b>&lt;i&gt;a</b>&lt;/i&gt;");
+  expect(markdownToTelegramHtml("_<b>a_</b>")).toBe("<i>&lt;b&gt;a</i>&lt;/b&gt;");
+  expect(markdownToTelegramHtml("~~<u>a~~</u>")).toBe("<s>&lt;u&gt;a</s>&lt;/u&gt;");
+  expect(markdownToTelegramHtml("<b>x<i>y</b>z</i>")).toBe("&lt;b&gt;x&lt;i&gt;y&lt;/b&gt;z&lt;/i&gt;");
+  expect(markdownToTelegramHtml("[x](<b>u</b>)")).toBe('<a href="&lt;b&gt;u&lt;/b&gt;">x</a>');
+});
+
+test("anything that is not a closed pair of a plain formatting tag stays escaped", () => {
+  expect(markdownToTelegramHtml("an open <b> tag")).toBe("an open &lt;b&gt; tag");
+  expect(markdownToTelegramHtml("<script>x</script> <div>y</div>")).toBe("&lt;script&gt;x&lt;/script&gt; &lt;div&gt;y&lt;/div&gt;");
+  expect(markdownToTelegramHtml('<a href="https://x.y">l</a>')).toBe('&lt;a href="https://x.y"&gt;l&lt;/a&gt;');
+  expect(markdownToTelegramHtml("`<b>x</b>`")).toBe("<code>&lt;b&gt;x&lt;/b&gt;</code>");
+  expect(markdownToTelegramHtml("```\n<b>x</b>\n```")).toBe("<pre><code>&lt;b&gt;x&lt;/b&gt;\n</code></pre>");
+  expect(markdownToTelegramHtml("&lt;b&gt;x&lt;/b&gt;")).toBe("&amp;lt;b&amp;gt;x&amp;lt;/b&amp;gt;");
+});

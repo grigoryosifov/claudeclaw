@@ -15,9 +15,33 @@ export function normalizeTelegramText(text: string): string {
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
 
+const escapeHtml = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** Attribute-less inline formatting tags Telegram's HTML parse mode accepts. */
+const TELEGRAM_INLINE_TAGS = ["b", "strong", "i", "em", "u", "ins", "s", "strike", "del"];
+
+/**
+ * A reply already written in Telegram's own HTML (<b>, <i>, <code>, <pre>) keeps that
+ * formatting; everything else in angle brackets is escaped and shows as text. When the kept
+ * tags and the markdown around them do not nest (**<i>a**</i>), Telegram would refuse the
+ * message, so that text is rendered with every literal tag escaped instead.
+ */
 export function markdownToTelegramHtml(text: string): string {
   if (!text) return "";
+  const kept = renderTelegramHtml(text, true);
+  return isWellNested(kept) ? kept : renderTelegramHtml(text, false);
+}
 
+function isWellNested(html: string): boolean {
+  const stack: string[] = [];
+  for (const m of html.matchAll(/<(\/?)([a-z]+)(?:\s[^<>]*)?>/g)) {
+    if (!m[1]) stack.push(m[2]);
+    else if (stack.pop() !== m[2]) return false;
+  }
+  return stack.length === 0;
+}
+
+function renderTelegramHtml(text: string, keepHtmlTags: boolean): string {
   // 1. Extract and protect code blocks
   const codeBlocks: string[] = [];
   text = text.replace(/```[\w]*\n?([\s\S]*?)```/g, (_m, code) => {
@@ -32,6 +56,18 @@ export function markdownToTelegramHtml(text: string): string {
     return `\x00IC${inlineCodes.length - 1}\x00`;
   });
 
+  // 2b. Code written as HTML is code too: its content is protected from the markdown steps.
+  if (keepHtmlTags) {
+    text = text.replace(/<pre>(?:<code>)?([^\x00]*?)(?:<\/code>)?<\/pre>/gi, (_m, code) => {
+      codeBlocks.push(code);
+      return `\x00CB${codeBlocks.length - 1}\x00`;
+    });
+    text = text.replace(/<code>([^\x00]*?)<\/code>/gi, (_m, code) => {
+      inlineCodes.push(code);
+      return `\x00IC${inlineCodes.length - 1}\x00`;
+    });
+  }
+
   // 3. Strip markdown headers
   text = text.replace(/^#{1,6}\s+(.+)$/gm, "$1");
 
@@ -39,7 +75,20 @@ export function markdownToTelegramHtml(text: string): string {
   text = text.replace(/^>\s*(.*)$/gm, "$1");
 
   // 5. Escape HTML special characters
-  text = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  text = escapeHtml(text);
+
+  // 5b. Closed pairs of the inline formatting tags come back from the escape, innermost first.
+  if (keepHtmlTags) {
+    for (const tag of TELEGRAM_INLINE_TAGS) {
+      const open = `&lt;${tag}&gt;`;
+      const pair = new RegExp(`${open}((?:(?!${open})[\\s\\S])*?)&lt;/${tag}&gt;`, "gi");
+      let before: string;
+      do {
+        before = text;
+        text = text.replace(pair, `<${tag}>$1</${tag}>`);
+      } while (text !== before);
+    }
+  }
 
   // 6. Links [text](url) — before bold/italic to handle nested cases
   text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
@@ -59,14 +108,12 @@ export function markdownToTelegramHtml(text: string): string {
 
   // 11. Restore inline code with HTML tags
   for (let i = 0; i < inlineCodes.length; i++) {
-    const escaped = inlineCodes[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    text = text.replace(`\x00IC${i}\x00`, `<code>${escaped}</code>`);
+    text = text.replace(`\x00IC${i}\x00`, () => `<code>${escapeHtml(inlineCodes[i])}</code>`);
   }
 
   // 12. Restore code blocks with HTML tags
   for (let i = 0; i < codeBlocks.length; i++) {
-    const escaped = codeBlocks[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    text = text.replace(`\x00CB${i}\x00`, `<pre><code>${escaped}</code></pre>`);
+    text = text.replace(`\x00CB${i}\x00`, () => `<pre><code>${escapeHtml(codeBlocks[i])}</code></pre>`);
   }
 
   return text;
