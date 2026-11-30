@@ -3,7 +3,8 @@ import { writeFile, unlink, mkdir } from "fs/promises";
 import { extractErrorDetail } from "../messaging";
 import { join } from "path";
 import { fileURLToPath } from "url";
-import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectClaudeMd, loadHeartbeatPromptTemplate, isRateLimited, getRateLimitResetAt, wasRateLimitNotified, markRateLimitNotified } from "../runner";
+import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectClaudeMd, loadHeartbeatPromptTemplate, getRateLimitHold, describeRateLimitHold } from "../runner";
+import { announceHold, jobTickAction, type HoldVerdict } from "../rateLimit";
 import { writeState, type StateData } from "../statusline";
 import { cronMatches, nextCronMatch } from "../cron";
 import { clearJobSchedule, loadJobs, shouldForwardJobResult, snapshotJobFrontmatter, runPrecheck, promptWithPrecheckOutput, DEFAULT_PRECHECK_TIMEOUT_SECONDS } from "../jobs";
@@ -393,6 +394,8 @@ export async function start(args: string[] = []) {
   let currentJobs: Job[] = jobs;
   let nextHeartbeatAt = 0;
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  // Usage-limit holds already announced (scope → hold end), shared by the heartbeat and the job tick.
+  const holdAnnouncements = new Map<string, number>();
   const daemonStartedAt = Date.now();
 
   // --- Telegram ---
@@ -690,12 +693,11 @@ export async function start(args: string[] = []) {
     );
 
     function tick() {
-      if (isRateLimited()) {
-        const resetAt = new Date(getRateLimitResetAt());
-        console.log(`[${ts()}] Heartbeat skipped (rate limited until ${resetAt.toISOString()})`);
-        if (!wasRateLimitNotified()) {
-          markRateLimitNotified();
-          const msg = `Usage limit hit. Pausing until ${resetAt.toUTCString()}. Heartbeats and jobs suspended.`;
+      const hold = getRateLimitHold();
+      if (hold) {
+        console.log(`[${ts()}] Heartbeat skipped (rate limited until ${new Date(hold.until).toISOString()})`);
+        if (announceHold(holdAnnouncements, hold, Date.now())) {
+          const msg = `${describeRateLimitHold(hold)}. Heartbeats and the jobs on that model are paused until then.`;
           forwardToTelegram("", { exitCode: 1, stdout: msg, stderr: "" });
           forwardToDiscord("", { exitCode: 1, stdout: msg, stderr: "" });
         }
@@ -979,31 +981,39 @@ export async function start(args: string[] = []) {
 
   setInterval(() => {
     const now = new Date();
-    if (!isRateLimited()) {
-      for (const job of currentJobs) {
-        // Fire pending retries before checking the cron schedule.
-        const retryState = jobRetryState.get(job.name);
-        if (retryState && retryState.retryAt <= Date.now()) {
-          // Push retryAt to sentinel so subsequent cron ticks don't re-fire while in flight.
-          // runJob's .then() handler overwrites this with the real next-retry time (or deletes it).
-          retryState.retryAt = Number.MAX_SAFE_INTEGER;
-          console.log(`[${ts()}] Retrying job: ${job.name} (attempt ${retryState.failCount + 1}/${job.retry})`);
-          runJob(job);
-          continue;
-        }
-        if (cronMatches(job.schedule, now, currentSettings.timezoneOffsetMinutes)) {
-          runJob(job);
-        }
+    // Jobs skipped this tick, grouped by the hold that skipped them, for one notice per newly held scope.
+    const skippedByHold = new Map<string, { hold: HoldVerdict; jobs: string[] }>();
+    for (const job of currentJobs) {
+      const retryState = jobRetryState.get(job.name);
+      const tickAt = Date.now();
+      // A limit that names a model holds only the jobs that run on it (a job's `model:` overrides the settings model).
+      const hold = getRateLimitHold(job.model);
+      const action = jobTickAction({
+        held: hold !== null,
+        retryDue: !!retryState && retryState.retryAt <= tickAt,
+        scheduleDue: cronMatches(job.schedule, now, currentSettings.timezoneOffsetMinutes),
+      });
+      if (action === "skip") {
+        jobLastResult.set(job.name, { result: "skipped", ranAt: tickAt });
+        const group = skippedByHold.get(hold!.scope) ?? { hold: hold!, jobs: [] };
+        group.jobs.push(job.name);
+        skippedByHold.set(hold!.scope, group);
+      } else if (action === "retry") {
+        // Push retryAt to sentinel so subsequent cron ticks don't re-fire while in flight.
+        // runJob's .then() handler overwrites this with the real next-retry time (or deletes it).
+        retryState!.retryAt = Number.MAX_SAFE_INTEGER;
+        console.log(`[${ts()}] Retrying job: ${job.name} (attempt ${retryState!.failCount + 1}/${job.retry})`);
+        runJob(job);
+      } else if (action === "run") {
+        runJob(job);
       }
-    } else {
-      const skippedAt = Date.now();
-      for (const job of currentJobs) {
-        const retryState = jobRetryState.get(job.name);
-        const retryDue = !!retryState && retryState.retryAt <= skippedAt;
-        const scheduleDue = cronMatches(job.schedule, now, currentSettings.timezoneOffsetMinutes);
-        if (retryDue || scheduleDue) {
-          jobLastResult.set(job.name, { result: "skipped", ranAt: skippedAt });
-        }
+    }
+    for (const { hold, jobs } of skippedByHold.values()) {
+      console.log(`[${ts()}] Jobs skipped (${hold.scope} limit until ${new Date(hold.until).toISOString()}): ${jobs.join(", ")}`);
+      if (announceHold(holdAnnouncements, hold, Date.now())) {
+        const msg = `${describeRateLimitHold(hold)}. Skipping: ${jobs.join(", ")}.`;
+        forwardToTelegram("", { exitCode: 1, stdout: msg, stderr: "" });
+        forwardToDiscord("", { exitCode: 1, stdout: msg, stderr: "" });
       }
     }
     updateState();

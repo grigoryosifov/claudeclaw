@@ -34,6 +34,16 @@ import { claudeClawDir } from "./paths";
 import { readBotIdentity } from "./botIdentity";
 import { findSessionJsonlPath } from "./sessionFiles";
 import { guardSessionBody, isUploadError, continuationPrompt } from "./bodyGuard";
+import {
+  RateLimitGate,
+  extractRateLimitMessage,
+  formatResetTime,
+  isUsableFallback,
+  limitedModelFamily,
+  planLimitRecords,
+  runModelCandidates,
+  type HoldVerdict,
+} from "./rateLimit";
 
 const LOGS_DIR = join(claudeClawDir(), "logs");
 const ACTIVE_RUNS_FILE = join(claudeClawDir(), "active-runs");
@@ -174,8 +184,6 @@ export interface AgentStreamEvent {
   result?: string;
 }
 
-const RATE_LIMIT_PATTERN = /you(?:'|')ve hit your limit|out of extra usage/i;
-const RATE_LIMIT_RESET_PATTERN = /resets?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\(?\s*UTC\s*\)?/i;
 const SIGNATURE_ERROR = /Invalid.*signature.*thinking block/i;
 
 // Claude Code prints this when --resume references a session it no longer
@@ -210,49 +218,30 @@ function withOutputFormat(args: string[], format: string): string[] {
 }
 
 // --- Rate limit state ---
-let rateLimitResetAt: number = 0; // epoch ms; 0 = not rate-limited
-let rateLimitNotified: boolean = false;
+// A limit that names no model holds runs on the account it was hit on; a limit that names a model
+// ("your Fable limit") holds only runs on that model there. Neither holds a run whose fallback
+// (another model or another account) is free, since the runner retries on the fallback.
+const rateLimitGate = new RateLimitGate();
 
-function parseRateLimitResetTime(text: string): number | null {
-  const match = text.match(RATE_LIMIT_RESET_PATTERN);
-  if (!match) return null;
-
-  let hours = Number(match[1]);
-  const minutes = match[2] ? Number(match[2]) : 0;
-  const ampm = match[3]?.toLowerCase();
-
-  if (ampm === "pm" && hours < 12) hours += 12;
-  if (ampm === "am" && hours === 12) hours = 0;
-
-  const now = new Date();
-  const reset = new Date(now);
-  reset.setUTCHours(hours, minutes, 0, 0);
-  if (reset.getTime() <= now.getTime()) {
-    reset.setUTCDate(reset.getUTCDate() + 1);
-  }
-  return reset.getTime();
+function fallbackOf(settings: ReturnType<typeof getSettings>): ModelConfig {
+  return { model: settings.fallback?.model ?? "", api: settings.fallback?.api ?? "" };
 }
 
-export function isRateLimited(): boolean {
-  if (rateLimitResetAt === 0) return false;
-  if (Date.now() >= rateLimitResetAt) {
-    rateLimitResetAt = 0;
-    rateLimitNotified = false;
-    return false;
-  }
-  return true;
+/**
+ * The hold on a run started with `modelOverride` (job `model:`, chat /model; omit for the settings
+ * model or agentic routing), or null when it may run. Under agentic routing the run is held only
+ * when every mode's model is held; the routed model is checked again inside the runner.
+ */
+export function getRateLimitHold(modelOverride?: string): HoldVerdict | null {
+  const settings = getSettings();
+  return rateLimitGate.hold(runModelCandidates(modelOverride, settings), settings.api, fallbackOf(settings));
 }
 
-export function getRateLimitResetAt(): number {
-  return rateLimitResetAt;
-}
-
-export function wasRateLimitNotified(): boolean {
-  return rateLimitNotified;
-}
-
-export function markRateLimitNotified(): void {
-  rateLimitNotified = true;
+/** "Fable usage limit until Wed 2 Dec 17:00 (Europe/Sofia)" — the date shows when the reset is not today. */
+export function describeRateLimitHold(hold: HoldVerdict): string {
+  const settings = getSettings();
+  const what = hold.scope === "account" ? "Usage limit" : `${hold.scope[0]!.toUpperCase()}${hold.scope.slice(1)} usage limit`;
+  return `${what} until ${formatResetTime(hold.until, Date.now(), settings.timezone, settings.timezoneOffsetMinutes)}`;
 }
 
 // Serial run lanes (main lane + per-thread lanes) live in ./queue — `enqueue` is imported above.
@@ -291,23 +280,6 @@ export function killActive(): boolean {
 /** True while any main-queue agent is processing a task (excludes fork). */
 export function isMainBusy(): boolean {
   return mainRunCount > 0;
-}
-
-function extractRateLimitMessage(stdout: string, stderr: string): string | null {
-  const candidates = [stdout, stderr];
-  for (const text of candidates) {
-    const trimmed = text.trim();
-    if (trimmed && RATE_LIMIT_PATTERN.test(trimmed)) return trimmed;
-  }
-  return null;
-}
-
-function sameModelConfig(a: ModelConfig, b: ModelConfig): boolean {
-  return a.model.trim().toLowerCase() === b.model.trim().toLowerCase() && a.api.trim() === b.api.trim();
-}
-
-function hasModelConfig(value: ModelConfig): boolean {
-  return value.model.trim().length > 0 || value.api.trim().length > 0;
 }
 
 function isNotFoundError(error: unknown): boolean {
@@ -476,7 +448,7 @@ async function runClaudeStream(
   cwd?: string,
   onChunk?: (text: string) => void,
   onToolEvent?: (line: string) => void
-): Promise<{ rawStdout: string; stderr: string; exitCode: number; sessionId?: string }> {
+): Promise<{ rawStdout: string; stderr: string; exitCode: number; sessionId?: string; limitSignal: boolean }> {
   const args = [...baseArgs];
   const normalizedModel = model.trim().toLowerCase();
   if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
@@ -492,6 +464,8 @@ async function runClaudeStream(
   let sessionId: string | undefined;
   let resultText = "";
   let stderr = "";
+  // The stream's own sign that the run ended on an API error (a usage limit is one).
+  let limitSignal = false;
 
   // Streaming state for onChunk/onToolEvent callbacks
   let streamDelivered = "";
@@ -519,6 +493,9 @@ async function runClaudeStream(
           if (event.type === "result" && typeof event.result === "string") {
             resultText = event.result;
           }
+          if (event.type === "result" && event.is_error === true) limitSignal = true;
+          if (event.type === "assistant" && event.error === "rate_limit") limitSignal = true;
+          if (event.type === "rate_limit_event" && (event.rate_limit_info as any)?.status === "rejected") limitSignal = true;
           // Emit streaming callbacks if provided
           if ((onChunk || onToolEvent) && event.type === "assistant" && (event.message as any)?.content) {
             const msg = event.message as any;
@@ -576,7 +553,7 @@ async function runClaudeStream(
     if (streamJsonTimeoutId) clearTimeout(streamJsonTimeoutId);
     await proc.exited;
     mainActiveProcs.delete(proc);
-    return { rawStdout: resultText, stderr: stderr.trim(), exitCode: proc.exitCode ?? 1, sessionId };
+    return { rawStdout: resultText, stderr: stderr.trim(), exitCode: proc.exitCode ?? 1, sessionId, limitSignal };
   } catch (err) {
     if (streamJsonTimeoutId) clearTimeout(streamJsonTimeoutId);
     mainActiveProcs.delete(proc);
@@ -584,7 +561,7 @@ async function runClaudeStream(
     setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, 5000);
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[${new Date().toLocaleTimeString()}] ${message}`);
-    return { rawStdout: "", stderr: message, exitCode: 124, sessionId };
+    return { rawStdout: "", stderr: message, exitCode: 124, sessionId, limitSignal };
   }
 }
 
@@ -644,7 +621,7 @@ async function runClaudeStreaming(
 
   let finalResult = "";
   let sessionId: string | undefined;
-  let isRateLimit = false;
+  let isRateLimit: boolean;
   let delivered = ""; // text already sent to onChunk for the current message
   let lastMsgId = ""; // reset delivered tracking when a new assistant message starts
   const pendingToolCalls = new Map<string, string>(); // tool_use_id → tool name
@@ -707,7 +684,6 @@ async function runClaudeStreaming(
         if (event.type === "result") {
           sessionId = event.session_id;
           finalResult = typeof event.result === "string" ? event.result : finalResult;
-          isRateLimit = RATE_LIMIT_PATTERN.test(finalResult);
         }
       } catch {}
     }
@@ -717,8 +693,7 @@ async function runClaudeStreaming(
   mainActiveProcs.delete(proc);
 
   const stderr = await stderrPromise;
-  // Also check stderr for rate limit signals
-  if (!isRateLimit) isRateLimit = RATE_LIMIT_PATTERN.test(stderr);
+  isRateLimit = extractRateLimitMessage({ stdout: finalResult, stderr, exitCode: proc.exitCode ?? 1 }) !== null;
 
   return { result: finalResult, stderr, exitCode: proc.exitCode ?? 1, sessionId, isRateLimit };
 }
@@ -1099,27 +1074,6 @@ async function execClaude(
   try {
   await mkdir(LOGS_DIR, { recursive: true });
 
-  // Rotate the global session if thresholds are exceeded (thread/agent sessions are not rotated).
-  let rotationSummary: string | null = null;
-  if (!threadId && !agentName) {
-    const { session: sessionConfig } = getSettings();
-    if (sessionConfig.autoRotate) {
-      const peeked = await peekSession();
-      if (peeked && needsRotation(peeked, sessionConfig)) {
-        rotationSummary = await rotateSession(sessionConfig);
-      }
-    }
-  }
-
-  const existing = threadId
-    ? await getThreadSession(threadId)
-    : await getSession(agentName);
-  const isNew = !existing?.sessionId;
-  // Start the watchdog clock for resumed sessions (we know the ID immediately).
-  if (existing) startSession(existing.sessionId);
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const logFile = join(LOGS_DIR, `${name}-${timestamp}.log`);
-
   const settings = getSettings();
   const { security, model, api, fallback, agentic, watchdog } = settings;
 
@@ -1147,6 +1101,40 @@ async function execClaude(
     model: fallback?.model ?? "",
     api: fallback?.api ?? "",
   };
+  // A known hold on this run's model (and on its fallback): answer with the CLI's own limit line
+  // instead of spawning a run that would only return it again. This is where an agentic bot's
+  // routed model is known; it also covers callers that pass no gate (buttons, wake-ups, events).
+  const held = rateLimitGate.hold([primaryConfig.model], api, fallbackConfig);
+  if (held) {
+    console.warn(
+      `[${new Date().toLocaleTimeString()}] Held: ${name} on ${primaryConfig.model || "default"} (${held.scope} limit) until ${new Date(held.until).toISOString()}; not spawning`
+    );
+    // Known gap: an agentic bot's `retry:` job passes the tick, lands here and burns its retries during the hold; fix: return a heldUntil marker the job handler treats as "retry at reset".
+    return { stdout: held.message, stderr: "", exitCode: 1 };
+  }
+
+  // Session rotation comes after the hold check, so a held run never spends a rotation summary run.
+  // Rotate the global session if thresholds are exceeded (thread/agent sessions are not rotated).
+  let rotationSummary: string | null = null;
+  if (!threadId && !agentName) {
+    const { session: sessionConfig } = getSettings();
+    if (sessionConfig.autoRotate) {
+      const peeked = await peekSession();
+      if (peeked && needsRotation(peeked, sessionConfig)) {
+        rotationSummary = await rotateSession(sessionConfig);
+      }
+    }
+  }
+
+  const existing = threadId
+    ? await getThreadSession(threadId)
+    : await getSession(agentName);
+  const isNew = !existing?.sessionId;
+  // Start the watchdog clock for resumed sessions (we know the ID immediately).
+  if (existing) startSession(existing.sessionId);
+  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const logFile = join(LOGS_DIR, `${name}-${timestamp}.log`);
+
   const securityArgs = buildSecurityArgs(security);
   const timeoutMs = timeoutMsOverride ?? resolveTimeoutMs(timeoutCategory ?? name);
 
@@ -1215,10 +1203,10 @@ async function execClaude(
   const spawnCwd = agentName ? await ensureAgentDir(agentName) : undefined;
 
   let exec = await runClaudeStream(args, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd, onChunk, onToolEvent);
-  const primaryRateLimit = extractRateLimitMessage(exec.rawStdout, exec.stderr);
+  const primaryRateLimit = extractRateLimitMessage({ stdout: exec.rawStdout, stderr: exec.stderr, exitCode: exec.exitCode, limitSignal: exec.limitSignal });
   let usedFallback = false;
 
-  if (primaryRateLimit && hasModelConfig(fallbackConfig) && !sameModelConfig(primaryConfig, fallbackConfig)) {
+  if (primaryRateLimit && isUsableFallback(primaryConfig, fallbackConfig)) {
     console.warn(
       `[${new Date().toLocaleTimeString()}] Claude limit reached; retrying with fallback${fallbackConfig.model ? ` (${fallbackConfig.model})` : ""}...`
     );
@@ -1232,7 +1220,7 @@ async function execClaude(
     }
     exec = await runClaudeStream(fallbackArgs, fallbackConfig.model, fallbackConfig.api, baseEnv, timeoutMs, spawnCwd);
     usedFallback = true;
-    let fallbackRateLimit = extractRateLimitMessage(exec.rawStdout, exec.stderr);
+    let fallbackRateLimit = extractRateLimitMessage({ stdout: exec.rawStdout, stderr: exec.stderr, exitCode: exec.exitCode, limitSignal: exec.limitSignal });
 
     // If the fallback resumed a corrupted session, reset it and retry fresh.
     if (!fallbackRateLimit && fallbackSession && exec.exitCode !== 0 && SIGNATURE_ERROR.test(exec.rawStdout + exec.stderr)) {
@@ -1243,7 +1231,7 @@ async function execClaude(
       );
       const freshFallbackArgs = fallbackArgs.filter((a) => a !== "--resume" && a !== fallbackSession.sessionId);
       exec = await runClaudeStream(freshFallbackArgs, fallbackConfig.model, fallbackConfig.api, baseEnv, timeoutMs, spawnCwd);
-      fallbackRateLimit = extractRateLimitMessage(exec.rawStdout, exec.stderr);
+      fallbackRateLimit = extractRateLimitMessage({ stdout: exec.rawStdout, stderr: exec.stderr, exitCode: exec.exitCode, limitSignal: exec.limitSignal });
       if (!fallbackRateLimit && exec.sessionId) {
         await createFallbackSession(exec.sessionId, agentName, threadId);
         console.log(`[${new Date().toLocaleTimeString()}] Fallback session recovered: ${exec.sessionId}${flabel}`);
@@ -1314,7 +1302,7 @@ async function execClaude(
     exitCode !== 0 &&
     !usedFallback &&
     settings.session.recoverOnUploadError &&
-    !extractRateLimitMessage(rawStdout, stderr) &&
+    !extractRateLimitMessage({ stdout: rawStdout, stderr, exitCode, limitSignal: exec.limitSignal }) &&
     isUploadError(`${rawStdout}\n${stderr}`)
   ) {
     const shrunk = await shrinkAfterUploadError(
@@ -1378,16 +1366,28 @@ async function execClaude(
     recoveredFromStale = true;
   }
 
-  const rateLimitMessage = extractRateLimitMessage(rawStdout, stderr);
+  const rateLimitMessage = extractRateLimitMessage({ stdout: rawStdout, stderr, exitCode, limitSignal: exec.limitSignal });
+
+  // Record each limit line this run met, on the account and model it was met on. When the fallback
+  // answered (exit 0), the primary's line is held against the primary model only (planLimitRecords).
+  for (const rec of planLimitRecords({
+    primary: primaryConfig,
+    primaryLine: primaryRateLimit,
+    fallback: fallbackConfig,
+    fallbackRan: usedFallback,
+    finalLine: rateLimitMessage,
+    fallbackExitCode: usedFallback ? exitCode : null,
+  })) {
+    const at = rateLimitGate.record(rec.message, rec.ran, Date.now(), rec.modelScoped);
+    const scope = limitedModelFamily(rec.message) || rec.modelScoped ? `model ${rec.ran.model || "default"}` : "account";
+    const which = rec.ran === fallbackConfig ? "fallback" : "primary";
+    console.warn(
+      `[${new Date().toLocaleTimeString()}] Rate limit detected (${which}, ${scope}). Reset at: ${new Date(at).toISOString()}`
+    );
+  }
 
   if (rateLimitMessage) {
     stdout = rateLimitMessage;
-    const resetTime = parseRateLimitResetTime(rateLimitMessage);
-    rateLimitResetAt = resetTime ?? (Date.now() + 60 * 60_000);
-    rateLimitNotified = false;
-    console.warn(
-      `[${new Date().toLocaleTimeString()}] Rate limit detected. Reset at: ${new Date(rateLimitResetAt).toISOString()}`
-    );
   }
 
   // Surface stderr when the result event never arrived (abort, tool error, etc.)

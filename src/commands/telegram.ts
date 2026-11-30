@@ -1,4 +1,4 @@
-import { ensureProjectClaudeMd, run, runUserMessage, runFork, killActive, compactCurrentSession, compactCurrentThreadSession, isRateLimited, getRateLimitResetAt, getPermissionMode, setPermissionMode, type PermissionMode } from "../runner";
+import { ensureProjectClaudeMd, run, runUserMessage, runFork, killActive, compactCurrentSession, compactCurrentThreadSession, getRateLimitHold, describeRateLimitHold, getPermissionMode, setPermissionMode, type PermissionMode } from "../runner";
 import { laneDepth } from "../queue";
 import { wrapUntrusted } from "../prompt-safety";
 import { isAllowed } from "../allowlist";
@@ -1303,10 +1303,9 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   }
 
   // If rate-limited, reply immediately without calling Claude
-  if (isRateLimited()) {
-    const resetAt = new Date(getRateLimitResetAt());
-    const resetStr = resetAt.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
-    await sendMessage(config.token, chatId, `Usage limit reached. Resets at ${resetStr} UTC. I'll be back after that.`, threadId);
+  const hold = getRateLimitHold(chatModels.get(chatId));
+  if (hold) {
+    await sendMessage(config.token, chatId, `${describeRateLimitHold(hold)}. I'll be back after that.`, threadId);
     return;
   }
 
