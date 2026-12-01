@@ -2,6 +2,7 @@ import { ensureProjectClaudeMd, run, runUserMessage, runFork, killActive, compac
 import { laneDepth } from "../queue";
 import { wrapUntrusted } from "../prompt-safety";
 import { isAllowed } from "../allowlist";
+import { holdNoticeRecipients } from "../copyHeader";
 import { extractErrorDetail } from "../messaging";
 import { loadPendingResume } from "../pending-resume";
 import { getSettings, loadSettings } from "../config";
@@ -1305,7 +1306,10 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   // If rate-limited, reply immediately without calling Claude
   const hold = getRateLimitHold(chatModels.get(chatId));
   if (hold) {
-    await sendMessage(config.token, chatId, `${describeRateLimitHold(hold)}. I'll be back after that.`, threadId);
+    // The person who wrote is told plainly, owner or operator alike (no job names in this line).
+    for (const to of holdNoticeRecipients("chat-reply", config.allowedUserIds, config.copyHeader, chatId)) {
+      await sendMessage(config.token, to, `${describeRateLimitHold(hold)}. I'll be back after that.`, threadId);
+    }
     return;
   }
 

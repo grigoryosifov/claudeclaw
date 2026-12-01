@@ -1,10 +1,10 @@
-import { automationTitle, copyHeaderFor } from "../copyHeader";
+import { automationTitle, copyHeaderFor, holdNoticeTargets, holdNoticeToDiscord } from "../copyHeader";
 import { writeFile, unlink, mkdir } from "fs/promises";
-import { extractErrorDetail } from "../messaging";
+import { forwardedText } from "../messaging";
 import { join } from "path";
 import { fileURLToPath } from "url";
 import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectClaudeMd, loadHeartbeatPromptTemplate, getRateLimitHold, describeRateLimitHold } from "../runner";
-import { announceHold, jobTickAction, type HoldVerdict } from "../rateLimit";
+import { jobTickAction, type HoldVerdict } from "../rateLimit";
 import { writeState, type StateData } from "../statusline";
 import { cronMatches, nextCronMatch } from "../cron";
 import { clearJobSchedule, loadJobs, shouldForwardJobResult, snapshotJobFrontmatter, runPrecheck, promptWithPrecheckOutput, DEFAULT_PRECHECK_TIMEOUT_SECONDS } from "../jobs";
@@ -635,12 +635,15 @@ export async function start(args: string[] = []) {
     }
   }
 
-  function forwardToTelegram(label: string, result: { exitCode: number; stdout: string; stderr: string }, title?: string) {
+  function forwardToTelegram(
+    label: string,
+    result: { exitCode: number; stdout: string; stderr: string; notice?: boolean },
+    title?: string,
+    only?: number[],
+  ) {
     if (!telegramSend || currentSettings.telegram.allowedUserIds.length === 0) return;
-    const text = result.exitCode === 0
-      ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
-      : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown"}`;
-    const recipients = currentSettings.telegram.allowedUserIds;
+    const text = forwardedText(label, result);
+    const recipients = only ?? currentSettings.telegram.allowedUserIds;
     const automation = automationTitle(label || "heartbeat", title);
     for (const userId of recipients) {
       const header = copyHeaderFor(currentSettings.telegram.copyHeader, userId, recipients, automation);
@@ -650,11 +653,9 @@ export async function start(args: string[] = []) {
     }
   }
 
-  function forwardToDiscord(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
+  function forwardToDiscord(label: string, result: { exitCode: number; stdout: string; stderr: string; notice?: boolean }) {
     if (!discordSendToUser || currentSettings.discord.allowedUserIds.length === 0) return;
-    const text = result.exitCode === 0
-      ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
-      : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown"}`;
+    const text = forwardedText(label, result);
     for (const userId of currentSettings.discord.allowedUserIds) {
       discordSendToUser(userId, text).catch((err) =>
         console.error(`[Discord] Failed to forward to ${userId}: ${err}`)
@@ -664,9 +665,7 @@ export async function start(args: string[] = []) {
 
   function forwardToSlack(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
     if (!slackSendToUser || currentSettings.slack.allowedUserIds.length === 0) return;
-    const text = result.exitCode === 0
-      ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
-      : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown"}`;
+    const text = forwardedText(label, result);
     for (const userId of currentSettings.slack.allowedUserIds) {
       slackSendToUser(userId, text).catch((err) =>
         console.error(`[Slack] Failed to forward to ${userId}: ${err}`)
@@ -696,10 +695,14 @@ export async function start(args: string[] = []) {
       const hold = getRateLimitHold();
       if (hold) {
         console.log(`[${ts()}] Heartbeat skipped (rate limited until ${new Date(hold.until).toISOString()})`);
-        if (announceHold(holdAnnouncements, hold, Date.now())) {
+        // Names no job, so the owner of a client bot gets it too (once per hold, whichever notice fires first).
+        const to = holdNoticeTargets("paused", hold, holdAnnouncements, currentSettings.telegram.allowedUserIds, currentSettings.telegram.copyHeader, Date.now());
+        if (to !== null) {
           const msg = `${describeRateLimitHold(hold)}. Heartbeats and the jobs on that model are paused until then.`;
-          forwardToTelegram("", { exitCode: 1, stdout: msg, stderr: "" });
-          forwardToDiscord("", { exitCode: 1, stdout: msg, stderr: "" });
+          if (to.length > 0) forwardToTelegram("", { exitCode: 1, stdout: msg, stderr: "", notice: true }, undefined, to);
+          if (holdNoticeToDiscord("paused", currentSettings.telegram.copyHeader)) {
+            forwardToDiscord("", { exitCode: 1, stdout: msg, stderr: "", notice: true });
+          }
         }
         return;
       }
@@ -1010,10 +1013,15 @@ export async function start(args: string[] = []) {
     }
     for (const { hold, jobs } of skippedByHold.values()) {
       console.log(`[${ts()}] Jobs skipped (${hold.scope} limit until ${new Date(hold.until).toISOString()}): ${jobs.join(", ")}`);
-      if (announceHold(holdAnnouncements, hold, Date.now())) {
+      // Job names are operator-internal: on a client bot only the operators get this notice.
+      const to = holdNoticeTargets("skipped-jobs", hold, holdAnnouncements, currentSettings.telegram.allowedUserIds, currentSettings.telegram.copyHeader, Date.now());
+      if (to !== null) {
         const msg = `${describeRateLimitHold(hold)}. Skipping: ${jobs.join(", ")}.`;
-        forwardToTelegram("", { exitCode: 1, stdout: msg, stderr: "" });
-        forwardToDiscord("", { exitCode: 1, stdout: msg, stderr: "" });
+        if (to.length > 0) forwardToTelegram("", { exitCode: 1, stdout: msg, stderr: "", notice: true }, undefined, to);
+        // Discord has no operator list: job names go there only on a bot without telegram.copyHeader.
+        if (holdNoticeToDiscord("skipped-jobs", currentSettings.telegram.copyHeader)) {
+          forwardToDiscord("", { exitCode: 1, stdout: msg, stderr: "", notice: true });
+        }
       }
     }
     updateState();

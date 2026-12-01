@@ -21,3 +21,17 @@ export function extractErrorDetail(result: { stdout: string; stderr: string }): 
 
   return stdout;
 }
+
+/**
+ * The text a job, heartbeat or trigger result is forwarded with. A failed run opens with
+ * "error (exit N): "; a notice (a usage-limit hold) is not a failed run, so it goes out as written.
+ */
+export function forwardedText(
+  label: string,
+  result: { exitCode: number; stdout: string; stderr: string; notice?: boolean },
+): string {
+  if (result.notice) return `${label ? `[${label}]\n` : ""}${result.stdout}`;
+  return result.exitCode === 0
+    ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
+    : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown"}`;
+}
