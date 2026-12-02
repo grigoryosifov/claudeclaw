@@ -317,11 +317,36 @@ export async function snapshotJobFrontmatter(
   };
 }
 
-export async function clearJobSchedule(jobName: string): Promise<void> {
-  const path = resolveJobPath(jobName);
+/**
+ * Whether a one-shot whose precheck skipped is finished. True only for a dated schedule (minute, hour, day of
+ * month and month fixed; a weekday may be named too): it cannot fire again for a year, so the skip is final and
+ * the daemon clears the schedule the way a run's finally does (the medic watch reads "no schedule" as done, and
+ * the file survives restarts, which the in-memory skip result does not). A one-shot on a repeating schedule
+ * ("every 10 minutes until X is ready, then once") keeps it: there a skip stays "skip this tick".
+ */
+export function clearsOnPrecheckSkip(job: Pick<Job, "schedule" | "recurring">): boolean {
+  if (job.recurring) return false;
+  const f = (job.schedule ?? "").trim().split(/\s+/);
+  return f.length === 5 && f.slice(0, 4).every((x) => /^\d+$/.test(x));
+}
+
+/**
+ * Remove a job's `schedule:` line. With `expectedSchedule`, only when the file still carries that schedule (read
+ * the way the loader reads it): an edit made while a precheck ran is never wiped. Returns whether it cleared.
+ */
+export async function clearJobSchedule(
+  jobName: string,
+  expectedSchedule?: string,
+  path: string = resolveJobPath(jobName)
+): Promise<boolean> {
   const content = await Bun.file(path).text();
   const match = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n([\s\S]*)$/);
-  if (!match) return;
+  if (!match) return false;
+  if (expectedSchedule !== undefined) {
+    const line = match[1].split("\n").map((l) => l.trim()).find((l) => l.startsWith("schedule:"));
+    const current = line ? parseFrontmatterValue(line.replace("schedule:", "")) : "";
+    if (current !== expectedSchedule) return false;
+  }
 
   const filteredFrontmatter = match[1]
     .split("\n")
@@ -332,4 +357,5 @@ export async function clearJobSchedule(jobName: string): Promise<void> {
   const body = match[2].trim();
   const next = `---\n${filteredFrontmatter}\n---\n${body}\n`;
   await Bun.write(path, next);
+  return true;
 }

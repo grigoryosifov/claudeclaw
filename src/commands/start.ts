@@ -7,7 +7,7 @@ import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectClaudeM
 import { jobTickAction, type HoldVerdict } from "../rateLimit";
 import { writeState, type StateData } from "../statusline";
 import { cronMatches, nextCronMatch } from "../cron";
-import { clearJobSchedule, loadJobs, shouldForwardJobResult, snapshotJobFrontmatter, runPrecheck, promptWithPrecheckOutput, DEFAULT_PRECHECK_TIMEOUT_SECONDS } from "../jobs";
+import { clearJobSchedule, clearsOnPrecheckSkip, loadJobs, shouldForwardJobResult, snapshotJobFrontmatter, runPrecheck, promptWithPrecheckOutput, DEFAULT_PRECHECK_TIMEOUT_SECONDS } from "../jobs";
 import { removeThreadSession } from "../sessionManager";
 import { writePidFile, cleanupPidFile, checkExistingDaemon } from "../pid";
 import { initConfig, loadSettings, reloadSettings, resolvePrompt, type HeartbeatConfig, type Settings } from "../config";
@@ -902,6 +902,14 @@ export async function start(args: string[] = []) {
         if (pc.decision === "error") {
           const why = pc.timedOut ? `timed out after ${precheckTimeoutMs / 1000}s` : `exit ${pc.exitCode}`;
           console.error(`[${ts()}] ERROR Job ${job.name}: precheck failed (${why}): ${pc.stderr.trim().slice(0, 500)}`);
+        }
+        if (pc.decision === "skip" && clearsOnPrecheckSkip(job)) {
+          jobRetryState.delete(job.name);
+          clearJobSchedule(job.name, job.schedule)
+            .then((cleared) => console.log(cleared
+              ? `[${ts()}] Cleared schedule for one-time job (precheck skipped on its date): ${job.name}`
+              : `[${ts()}] Job ${job.name}: its schedule changed while the precheck ran; left as it is`))
+            .catch((err) => console.error(`[${ts()}] Failed to clear schedule for ${job.name}:`, err));
         }
         updateState();
       })

@@ -105,7 +105,7 @@ Your prompt here. Claude will run this at the scheduled time.
 
 **Timezone-aware**: All cron times are evaluated in the configured `timezone` from `settings.json`. E.g. `0 9 * * *` with `timezone: "UTC+2"` fires at 9:00 AM local time.
 
-**`recurring`**: If `true`, the job repeats on schedule. If omitted or `false`, the job is **one-shot** — the schedule is removed from the file after it runs.
+**`recurring`**: If `true`, the job repeats on schedule. If omitted or `false`, the job is **one-shot** — the schedule is removed from the file after it runs. A one-shot on a dated schedule (minute, hour, day of month and month fixed) whose `precheck` skips is finished too, and loses its schedule the same way; a one-shot on a repeating schedule keeps it, so its precheck is tried again on the next match.
 Legacy compatibility: `daily` is still accepted in existing job files.
 
 **`notify`**: Controls whether job output is forwarded to configured messaging platforms (Telegram, Discord). Accepts three values:
