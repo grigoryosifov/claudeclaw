@@ -1790,7 +1790,7 @@ async function poll(generation: number): Promise<void> {
       botUsername = me.result.username ?? null;
       botId = me.result.id;
       console.log(`  Bot: ${botUsername ? `@${botUsername}` : botId}`);
-      console.log(`  Group privacy: ${me.result.can_read_all_group_messages ? "disabled (reads all messages)" : "enabled (commands & mentions only)"}`);
+      console.log(`  Group privacy: ${me.result.can_read_all_group_messages ? "disabled (reads all messages)" : "enabled (commands and replies only; plain @mentions are NOT delivered. For a group bot: BotFather /setprivacy Disable, then re-add it)"}`);
     }
   } catch (err) {
     console.error(`[Telegram] getMe failed: ${err instanceof Error ? err.message : err}`);
