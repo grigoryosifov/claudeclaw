@@ -7,7 +7,8 @@ import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectClaudeM
 import { jobTickAction, type HoldVerdict } from "../rateLimit";
 import { writeState, type StateData } from "../statusline";
 import { cronMatches, nextCronMatch } from "../cron";
-import { clearJobSchedule, clearsOnPrecheckSkip, loadJobs, shouldForwardJobResult, snapshotJobFrontmatter, runPrecheck, promptWithPrecheckOutput, DEFAULT_PRECHECK_TIMEOUT_SECONDS } from "../jobs";
+import { clearJobSchedule, clearsOnPrecheckSkip, loadJobs, resolveJobPath, shouldForwardJobResult, snapshotJobFrontmatter, runPrecheck, promptWithPrecheckOutput, DEFAULT_PRECHECK_TIMEOUT_SECONDS } from "../jobs";
+import { clearPrecheckWait, recordPrecheckWait } from "../jobWaiting";
 import { removeThreadSession } from "../sessionManager";
 import { writePidFile, cleanupPidFile, checkExistingDaemon } from "../pid";
 import { initConfig, loadSettings, reloadSettings, resolvePrompt, type HeartbeatConfig, type Settings } from "../config";
@@ -880,6 +881,13 @@ export async function start(args: string[] = []) {
   // Jobs whose precheck is still running: a slow precheck must not stack up on the next tick.
   const precheckInFlight = new Set<string>();
 
+  // A one-shot's waiting record (src/jobWaiting.ts) ends when its run starts or its schedule is cleared.
+  // Bookkeeping only: a failure is one log line and never stops the tick or the run.
+  function dropPrecheckWait(jobName: string) {
+    clearPrecheckWait(jobName).catch((err) =>
+      console.error(`[${ts()}] Job ${jobName}: could not remove its precheck wait record: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
   function runJob(job: (typeof currentJobs)[0]) {
     if (!job.precheck) {
       startJobRun(job, "");
@@ -906,10 +914,17 @@ export async function start(args: string[] = []) {
         if (pc.decision === "skip" && clearsOnPrecheckSkip(job)) {
           jobRetryState.delete(job.name);
           clearJobSchedule(job.name, job.schedule)
-            .then((cleared) => console.log(cleared
-              ? `[${ts()}] Cleared schedule for one-time job (precheck skipped on its date): ${job.name}`
-              : `[${ts()}] Job ${job.name}: its schedule changed while the precheck ran; left as it is`))
+            .then((cleared) => {
+              console.log(cleared
+                ? `[${ts()}] Cleared schedule for one-time job (precheck skipped on its date): ${job.name}`
+                : `[${ts()}] Job ${job.name}: its schedule changed while the precheck ran; left as it is`);
+              if (cleared) dropPrecheckWait(job.name);
+            })
             .catch((err) => console.error(`[${ts()}] Failed to clear schedule for ${job.name}:`, err));
+        } else if (pc.decision === "skip" && !job.recurring) {
+          // A one-shot on a repeating schedule waits: leave the trace a watcher reads to tell waiting from dead.
+          recordPrecheckWait(job.name, resolveJobPath(job.name)).catch((err) =>
+            console.error(`[${ts()}] Job ${job.name}: could not record its precheck wait: ${err instanceof Error ? err.message : String(err)}`));
         }
         updateState();
       })
@@ -921,6 +936,7 @@ export async function start(args: string[] = []) {
   }
 
   function startJobRun(job: (typeof currentJobs)[0], precheckStdout: string) {
+    dropPrecheckWait(job.name);
     const timeoutMs = job.timeoutSeconds ? job.timeoutSeconds * 1000 : undefined;
     snapshotJobFrontmatter(job.name)
       .then((restoreFrontmatter) =>
@@ -983,6 +999,8 @@ export async function start(args: string[] = []) {
             try {
               await clearJobSchedule(job.name);
               console.log(`[${ts()}] Cleared schedule for one-time job: ${job.name}`);
+              // a precheck tick during the run may have recorded a wait; the job is done now
+              dropPrecheckWait(job.name);
             } catch (err) {
               console.error(`[${ts()}] Failed to clear schedule for ${job.name}:`, err);
             }
