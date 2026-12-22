@@ -909,7 +909,7 @@ export async function start(args: string[] = []) {
         jobLastResult.set(job.name, { result: pc.decision === "skip" ? "skipped" : "error", ranAt: Date.now() });
         if (pc.decision === "error") {
           const why = pc.timedOut ? `timed out after ${precheckTimeoutMs / 1000}s` : `exit ${pc.exitCode}`;
-          console.error(`[${ts()}] ERROR Job ${job.name}: precheck failed (${why}): ${pc.stderr.trim().slice(0, 500)}`);
+          console.error(`[${ts()}] ERROR Job ${job.name}: precheck failed (${why}): ${pc.stderr.trim().slice(-500)}`);
         }
         if (pc.decision === "skip" && clearsOnPrecheckSkip(job)) {
           jobRetryState.delete(job.name);

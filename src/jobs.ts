@@ -75,11 +75,14 @@ export async function runPrecheck(
   ]);
   const exitCode = await proc.exited;
   clearTimeout(timer);
+  // An uncaught Python exception also exits 1: without this a crashing precheck reads as
+  // "nothing to do" on every tick and its job stops without a line anywhere.
+  const crashed = exitCode === 1 && stderr.includes("Traceback (most recent call last)");
   const decision: PrecheckResult["decision"] = timedOut
     ? "error"
     : exitCode === 0
     ? "run"
-    : exitCode === 1
+    : exitCode === 1 && !crashed
     ? "skip"
     : "error";
   return { decision, exitCode: timedOut ? null : exitCode, stdout, stderr, timedOut };
