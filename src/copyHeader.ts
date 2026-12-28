@@ -13,6 +13,13 @@ import { announceHold } from "./rateLimit";
  * Configured per bot in settings.json under telegram.copyHeader:
  *   { "operatorUserIds": [<operator's Telegram id>], "clientName": "Patrick" }
  * With no copyHeader, or when the operator is the only recipient, nothing changes.
+ *
+ * Optional "operatorCopy" says which of those copies the operator still wants: "all" (the default),
+ * "errors" (only a run that failed) or "none". An operator who received every client message of
+ * several bots stopped reading any of them; with "none" the client's own message is unchanged and
+ * the operator learns of failures from the logs his own checks read. A message whose only
+ * recipients are operators (an operator-only job, a hold notice sent to operators) is never a copy
+ * and is always sent, and so is a usage-limit notice: it tells the operator that a bot is paused.
  */
 
 export interface CopyHeaderConfig {
@@ -20,6 +27,52 @@ export interface CopyHeaderConfig {
   operatorUserIds: number[];
   /** The client's first name as it reads in the header ("Patrick", "Joe"). */
   clientName: string;
+  /** Which copies the operator receives; absent means "all". */
+  operatorCopy?: OperatorCopyMode;
+}
+
+export type OperatorCopyMode = "all" | "errors" | "none";
+
+/**
+ * Whether to leave this recipient out: true only for an operator's copy of a message that somebody
+ * else (the client) also receives, when the bot's operatorCopy setting does not want that copy.
+ */
+export function skipOperatorCopy(
+  cfg: CopyHeaderConfig | undefined,
+  recipientId: number,
+  allRecipients: number[],
+  exitCode: number,
+): boolean {
+  if (!cfg || !cfg.clientName || !Array.isArray(cfg.operatorUserIds)) return false;
+  const mode = cfg.operatorCopy ?? "all";
+  if (mode === "all") return false;
+  const ops = cfg.operatorUserIds.map(Number);
+  if (!ops.includes(Number(recipientId))) return false;
+  if (!allRecipients.some((id) => !ops.includes(Number(id)))) return false;
+  return mode === "none" || exitCode === 0;
+}
+
+/**
+ * What a forwarded result sends, per recipient: the same text to everyone, the copy header in front of
+ * the operator's, and no entry for an operator whose copy the bot's operatorCopy setting leaves out.
+ */
+export function forwardPlan(
+  cfg: CopyHeaderConfig | undefined,
+  recipients: number[],
+  automation: string,
+  text: string,
+  result: { exitCode: number; notice?: boolean },
+): { sends: { userId: number; text: string }[]; skipped: number[] } {
+  const sends: { userId: number; text: string }[] = [];
+  const skipped: number[] = [];
+  for (const userId of recipients) {
+    if (!result.notice && skipOperatorCopy(cfg, userId, recipients, result.exitCode)) {
+      skipped.push(userId);
+      continue;
+    }
+    sends.push({ userId, text: copyHeaderFor(cfg, userId, recipients, automation) + text });
+  }
+  return { sends, skipped };
 }
 
 /** Human title for an automation: an explicit title wins, else the job name with dashes as spaces. */
@@ -52,7 +105,8 @@ export function parseCopyHeader(raw: unknown): CopyHeaderConfig | undefined {
   const ids = Array.isArray(r.operatorUserIds) ? r.operatorUserIds.map(Number).filter((n) => Number.isFinite(n)) : [];
   const name = typeof r.clientName === "string" ? r.clientName.trim() : "";
   if (ids.length === 0 || !name) return undefined;
-  return { operatorUserIds: ids, clientName: name };
+  const mode = r.operatorCopy === "errors" || r.operatorCopy === "none" ? r.operatorCopy : undefined;
+  return { operatorUserIds: ids, clientName: name, ...(mode ? { operatorCopy: mode } : {}) };
 }
 
 /**

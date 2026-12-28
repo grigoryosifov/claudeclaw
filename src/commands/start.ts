@@ -1,4 +1,4 @@
-import { automationTitle, copyHeaderFor, holdNoticeTargets, holdNoticeToDiscord } from "../copyHeader";
+import { automationTitle, forwardPlan, holdNoticeTargets, holdNoticeToDiscord } from "../copyHeader";
 import { writeFile, unlink, mkdir } from "fs/promises";
 import { forwardedText } from "../messaging";
 import { join } from "path";
@@ -646,11 +646,14 @@ export async function start(args: string[] = []) {
     const text = forwardedText(label, result);
     const recipients = only ?? currentSettings.telegram.allowedUserIds;
     const automation = automationTitle(label || "heartbeat", title);
-    for (const userId of recipients) {
-      const header = copyHeaderFor(currentSettings.telegram.copyHeader, userId, recipients, automation);
-      telegramSend(userId, header + text).catch((err) =>
-        console.error(`[Telegram] Failed to forward to ${userId}: ${err}`)
+    const plan = forwardPlan(currentSettings.telegram.copyHeader, recipients, automation, text, result);
+    for (const send of plan.sends) {
+      telegramSend(send.userId, send.text).catch((err) =>
+        console.error(`[Telegram] Failed to forward to ${send.userId}: ${err}`)
       );
+    }
+    if (plan.skipped.length > 0) {
+      console.log(`[${ts()}] Forwarded ${label || "heartbeat"} to ${plan.sends.length} chat(s), operator copy left out (exit ${result.exitCode})`);
     }
   }
 
