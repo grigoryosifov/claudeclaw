@@ -737,6 +737,11 @@ export async function start(args: string[] = []) {
         })
         .then((r) => {
           if (!r) return;
+          if (r.exitCode !== 0) {
+            // The operator's copy may be off, so the fleet failure scanner has to see this on stderr, as for jobs.
+            const head = (r.stdout || r.stderr || "").trim().split("\n")[0]?.slice(0, 200) ?? "";
+            console.error(`[${ts()}] ERROR Heartbeat failed (exit ${r.exitCode}): ${head}`);
+          }
           const normalized = r.stdout.trim();
           const shouldSuppress = normalized.startsWith("HEARTBEAT_OK") || normalized.endsWith("HEARTBEAT_OK");
           const shouldForward = currentSettings.heartbeat.forwardToTelegram || !shouldSuppress;
@@ -770,7 +775,7 @@ export async function start(args: string[] = []) {
     if (discordFlag) forwardToDiscord("", triggerResult);
     if (slackFlag) forwardToSlack("", triggerResult);
     if (triggerResult.exitCode !== 0) {
-      console.error(`[${ts()}] Startup trigger failed (exit ${triggerResult.exitCode}). Daemon will continue running.`);
+      console.error(`[${ts()}] ERROR Startup trigger failed (exit ${triggerResult.exitCode}). Daemon will continue running.`);
     }
   } else {
     // Bootstrap the session first so system prompt is initial context
