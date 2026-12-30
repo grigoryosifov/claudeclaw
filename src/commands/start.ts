@@ -5,6 +5,7 @@ import { join } from "path";
 import { fileURLToPath } from "url";
 import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectClaudeMd, loadHeartbeatPromptTemplate, getRateLimitHold, describeRateLimitHold } from "../runner";
 import { jobTickAction, type HoldVerdict } from "../rateLimit";
+import { dueTickDecision, jobRunInFlightSince, trackRun } from "../jobRuns";
 import { writeState, type StateData } from "../statusline";
 import { cronMatches, nextCronMatch } from "../cron";
 import { clearJobSchedule, clearsOnPrecheckSkip, loadJobs, resolveJobPath, shouldForwardJobResult, snapshotJobFrontmatter, runPrecheck, promptWithPrecheckOutput, DEFAULT_PRECHECK_TIMEOUT_SECONDS } from "../jobs";
@@ -946,7 +947,8 @@ export async function start(args: string[] = []) {
   function startJobRun(job: (typeof currentJobs)[0], precheckStdout: string) {
     dropPrecheckWait(job.name);
     const timeoutMs = job.timeoutSeconds ? job.timeoutSeconds * 1000 : undefined;
-    snapshotJobFrontmatter(job.name)
+    // In flight from here until the run has finished and its results are handled (src/jobRuns.ts).
+    trackRun(job.name, () => snapshotJobFrontmatter(job.name)
       .then((restoreFrontmatter) =>
         resolvePrompt(job.prompt)
           .then(async (prompt) => {
@@ -1013,7 +1015,7 @@ export async function start(args: string[] = []) {
               console.error(`[${ts()}] Failed to clear schedule for ${job.name}:`, err);
             }
           })
-      );
+      ));
   }
 
   setInterval(() => {
@@ -1042,7 +1044,13 @@ export async function start(args: string[] = []) {
         console.log(`[${ts()}] Retrying job: ${job.name} (attempt ${retryState!.failCount + 1}/${job.retry})`);
         runJob(job);
       } else if (action === "run") {
-        runJob(job);
+        const since = jobRunInFlightSince(job.name);
+        if (dueTickDecision(since, !!job.recurring) === "skip-in-flight") {
+          // The previous run is still working: no precheck and no second run queued behind it.
+          console.log(`[${ts()}] Job ${job.name}: previous run still working (${Math.round((tickAt - since!) / 60000)} min), tick skipped`);
+        } else {
+          runJob(job);
+        }
       }
     }
     for (const { hold, jobs } of skippedByHold.values()) {
